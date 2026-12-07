@@ -4,6 +4,7 @@ from ocatari.core import OCAtari, UPSCALE_FACTOR
 from tqdm import tqdm
 import cv2
 import os
+import tempfile
 from hackatari.utils import HackAtariArgumentParser
 
 # from hackatari.utils import load_color_swaps
@@ -58,7 +59,10 @@ class Renderer:
         reward_function: str,
         no_render: list = [],
         variant: int = 0,
-        difficulty: int = 0
+        difficulty: int = 0,
+        immediate_quit: bool = False,
+        random_seed: int = None,
+        reset_state: str = None,
     ):
         self.env = HackAtari(
             env_name,
@@ -75,14 +79,22 @@ class Renderer:
             full_action_space=True,
         )
 
-        self.env.reset(seed=42)
+        #self.env.reset(seed=random_seed)
+        self.env.reset()
         self.current_frame = self.env.render()
         self._init_pygame(self.current_frame)
         self.paused = False
 
         self.current_keys_down = set()
         self.current_mouse_pos = None
-        self.keys2actions = self.env.unwrapped.get_keys_to_action()
+        #print(f'kms@ 1) {self.env.unwrapped.get_keys_to_action().items()=}')
+        self.keys2actions = {}
+
+        for k, v in self.env.unwrapped.get_keys_to_action().items():
+            k = tuple(map(ord, k))
+            self.keys2actions[k] = v
+
+        #print(f'kms@ 2) {self.keys2actions=}')
 
         self.ram_grid_anchor_left = self.env_render_shape[0] + 28
         self.ram_grid_anchor_top = 28
@@ -93,6 +105,9 @@ class Renderer:
         self.no_render = no_render
         self.red_render = []
         self.obss = []
+
+        self.immediate_quit = immediate_quit
+        self.reset_state = reset_state
 
     def _init_pygame(self, sample_image):
         pygame.init()
@@ -108,6 +123,9 @@ class Renderer:
         self.ram_cell_value_font = pygame.font.SysFont("Pixel12x10", 30)
 
     def run(self):
+        old_lives_count = None
+        old_temperature = None
+        
         self.running = True
         fcount = 0
         while self.running:
@@ -116,20 +134,38 @@ class Renderer:
                 action = self._get_action()
                 reward = self.env.step(action)[1]
                 if reward != 0:
-                    print(reward)
+                    print(f'kms@ {reward=}')
                     pass
+
+                # kms@
+                ram = self.env._ale.getRAM()
+                lives_count = ram[76]
+                temperature = ram[101]
+
+                if old_temperature is not None:
+                    if temperature > old_temperature and lives_count >= old_lives_count:
+                        print('Level passed!')
+
+                old_lives_count = lives_count
+                old_temperature = temperature
+                
                 # print(self.env.objects)
                 self.current_frame = self.env.render().copy()
                 if fcount % 1 == 0:
                     self.obss.append(self.env.ale.getScreenRGB())
                 fcount += 1
             self._render()
+
+            if self.immediate_quit:
+                break
+
         pygame.quit()
 
     def _get_action(self):
         pressed_keys = list(self.current_keys_down)
         pressed_keys.sort()
         pressed_keys = tuple(pressed_keys)
+        # print(f'kms@ {pressed_keys=}')
         if pressed_keys in self.keys2actions.keys():
             return self.keys2actions[pressed_keys]
         else:
@@ -174,6 +210,13 @@ class Renderer:
                         self._decrement_ram_value_at(cell_idx)
 
             elif event.type == pygame.KEYDOWN:  # keyboard key pressed
+                # print(f'kms@ {event.key=}')
+                
+                # for x in self.keys2actions.keys():
+                #     #print(f'kms@ compare {chr(event.key)} vs {x}')
+                #     if chr(event.key) in x:
+                #         print(f'kms@ bingo {event.key}, {x}')
+                
                 if event.key == pygame.K_p:  # 'P': pause/resume
                     self.paused = not self.paused
 
@@ -187,6 +230,12 @@ class Renderer:
 
                 if event.key == pygame.K_r:  # 'R': reset
                     self.env.reset()
+
+                    if self.reset_state is not None:
+                        with open(self.reset_state, "rb") as f:
+                            state = pkl.load(f)
+                            self.env._ale.restoreState(state)
+                            print(f"State loaded from {self.reset_state}")
 
                 if event.key == pygame.K_i:  # 'I': save image
                     if self.paused:
@@ -202,6 +251,7 @@ class Renderer:
                     x for x in self.keys2actions.keys() if event.key in x
                     # (event.key,) in self.keys2actions.keys() or [x for x in self.keys2actions.keys() if event.key in x]:  # env action
                 ]:
+                    # print(f'kms@ added {event.key}')
                     self.current_keys_down.add(event.key)
 
                 elif pygame.K_0 <= event.key <= pygame.K_9:  # enter digit
@@ -468,6 +518,46 @@ if __name__ == "__main__":
         help="Cells to not render.",
         nargs="+",
     )
+    # kms@
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Random seed to init environment.",
+    )
+    parser.add_argument(
+        "-iq",
+        "--immediate_quit",
+        action='store_true',
+        help="Quit game immediately on start.",
+    )
+    parser.add_argument(
+        "-lr",
+        "--load_ram",
+        type=str,
+        default=None,
+        help="Load RAM from file on start.",
+    )
+    parser.add_argument(
+        "-sr",
+        "--save_ram",
+        action='store_true',
+        help="Save RAM on exit.",
+    )
+    # parser.add_argument(
+    #     "-ls",
+    #     "--load_state",
+    #     type=str,
+    #     default=None,
+    #     help="Load state from file on start.",
+    # )
+    parser.add_argument(
+        "-ss",
+        "--save_state",
+        action='store_true',
+        help="Save state on exit.",
+    )
+
 
     args = parser.parse_args()
 
@@ -481,14 +571,49 @@ if __name__ == "__main__":
         args.no_render,
         args.game_mode,
         args.difficulty,
+        args.immediate_quit,
+        args.seed,
+        reset_state=args.load_state,
     )
+
     if args.load_state:
         with open(args.load_state, "rb") as f:
             state = pkl.load(f)
             renderer.env._ale.restoreState(state)
             print(f"State loaded from {args.load_state}")
 
+    if args.load_ram:
+        with open(args.load_ram, "rb") as f:
+            ram = pkl.load(f)
+            assert type(ram) == np.ndarray
+            assert ram.shape == (128,)
+            assert ram.dtype == np.uint8
+
+            for i in range(ram.shape[0]):
+                renderer.env._ale.setRAM(i, ram[i])
+                
+            print(f'RAM loaded from "{args.load_ram}"')
+
     def exit_handler():
+        if args.save_ram:
+            os.makedirs('./rams', exist_ok=True)
+
+            with tempfile.NamedTemporaryFile(mode='wb', suffix='.pkl', dir='./rams', delete=False) as ram_file:
+                ram = renderer.env._ale.getRAM()
+                assert type(ram) == np.ndarray
+                assert ram.shape == (128,)
+                assert ram.dtype == np.uint8
+                pkl.dump(ram, ram_file)
+                print(f'RAM saved to "{ram_file.name}"')
+
+        if args.save_state:
+            os.makedirs('./states', exist_ok=True)
+
+            with tempfile.NamedTemporaryFile(mode='wb', suffix='.pkl', dir='./states', delete=False) as state_file:
+                state = renderer.env._ale.cloneState(include_rng=False)
+                pkl.dump(state, state_file)
+                print(f'State saved to "{state_file.name}"')
+        
         if renderer.no_render:
             print("\nno_render list: ")
             for i in sorted(renderer.no_render):
